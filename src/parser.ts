@@ -1,7 +1,9 @@
-import { CharStream, CommonTokenStream } from 'antlr4'
+import { CharStream, CommonTokenStream, PredictionMode } from 'antlr4'
 
 import SolidityLexer from './antlr/SolidityLexer'
-import SolidityParser from './antlr/SolidityParser'
+import SolidityParser, {
+  PrimaryExpressionContext,
+} from './antlr/SolidityParser'
 import {
   ASTNode,
   astNodeTypes,
@@ -49,7 +51,28 @@ export function tokenize(input: string, options: TokenizeOptions = {}): any {
   return buildTokenList(lexer.getAllTokens(), options)
 }
 
-export function parse(input: string, options: ParseOptions = {}): ParseResult {
+function useSLLForPrimaryIdentifiers(parser: SolidityParser) {
+  const simulator = parser._interp
+  const predict = simulator.adaptivePredict.bind(simulator)
+  simulator.adaptivePredict = (input, decision, ctx) => {
+    if (
+      !(ctx instanceof PrimaryExpressionContext) ||
+      input.LA(1) !== SolidityParser.Identifier
+    ) {
+      return predict(input, decision, ctx)
+    }
+
+    const mode = simulator.predictionMode
+    simulator.predictionMode = PredictionMode.SLL
+    try {
+      return predict(input, decision, ctx)
+    } finally {
+      simulator.predictionMode = mode
+    }
+  }
+}
+
+function parseSourceUnit(input: string, useSLL: boolean) {
   const inputStream = new CharStream(input)
   const lexer = new SolidityLexer(inputStream)
   const tokenStream = new CommonTokenStream(lexer)
@@ -62,8 +85,18 @@ export function parse(input: string, options: ParseOptions = {}): ParseResult {
   parser.removeErrorListeners()
   parser.addErrorListener(listener)
   parser.buildParseTrees = true
+  if (useSLL) useSLLForPrimaryIdentifiers(parser)
 
   const sourceUnit = parser.sourceUnit()
+  return { sourceUnit, listener, tokenStream, lexer }
+}
+
+export function parse(input: string, options: ParseOptions = {}): ParseResult {
+  let result = parseSourceUnit(input, true)
+  if (result.listener.hasErrors()) {
+    result = parseSourceUnit(input, false)
+  }
+  const { sourceUnit, listener, tokenStream, lexer } = result
 
   const astBuilder = new ASTBuilder(options)
 
