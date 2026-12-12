@@ -1,7 +1,14 @@
-import { CharStream, CommonTokenStream, PredictionMode } from 'antlr4'
+import {
+  CharStream,
+  CommonTokenStream,
+  PredictionMode,
+  Token as AntlrToken,
+} from 'antlr4'
 
 import SolidityLexer from './antlr/SolidityLexer'
 import SolidityParser, {
+  ExpressionContext,
+  FunctionCallContext,
   PrimaryExpressionContext,
 } from './antlr/SolidityParser'
 import {
@@ -51,14 +58,62 @@ export function tokenize(input: string, options: TokenizeOptions = {}): any {
   return buildTokenList(lexer.getAllTokens(), options)
 }
 
-function useSLLForPrimaryIdentifiers(parser: SolidityParser) {
+const expressionLoop = SolidityParser._ATN.decisionToState.find(
+  (state) =>
+    'isPrecedenceDecision' in state &&
+    state.isPrecedenceDecision === true &&
+    'ruleIndex' in state &&
+    state.ruleIndex === SolidityParser.RULE_expression
+)?.decision
+const openParen = SolidityParser.literalNames.indexOf("'('")
+const closeParen = SolidityParser.literalNames.indexOf("')'")
+const semicolon = SolidityParser.literalNames.indexOf("';'")
+const callPrecedence = 21
+const continueExpression = 1
+const endExpression = 2
+
+function argumentsEndStatement(stream: CommonTokenStream) {
+  stream.fill()
+  let depth = 1
+  for (let i = stream.index + 1; i < stream.tokens.length; i++) {
+    const token = stream.tokens[i]
+    if (token.channel !== AntlrToken.DEFAULT_CHANNEL) continue
+    if (depth === 0) return token.type === semicolon
+    if (token.type === openParen) depth++
+    if (token.type === closeParen) depth--
+  }
+  return false
+}
+
+function specializePrediction(
+  parser: SolidityParser,
+  stream: CommonTokenStream
+) {
   const simulator = parser._interp
   const predict = simulator.adaptivePredict.bind(simulator)
   simulator.adaptivePredict = (input, decision, ctx) => {
     if (
-      !(ctx instanceof PrimaryExpressionContext) ||
-      input.LA(1) !== SolidityParser.Identifier
+      decision === expressionLoop &&
+      input.LA(1) === openParen &&
+      parser.precpred(ctx, callPrecedence)
     ) {
+      let parent = ctx.parentCtx
+      while (parent instanceof ExpressionContext) parent = parent.parentCtx
+      if (!(parent instanceof FunctionCallContext)) return continueExpression
+      if (parent === ctx.parentCtx && argumentsEndStatement(stream)) {
+        return endExpression
+      }
+      return predict(input, decision, ctx)
+    }
+
+    const primaryIdentifier =
+      ctx instanceof PrimaryExpressionContext &&
+      input.LA(1) === SolidityParser.Identifier
+    const parenthesizedExpression =
+      ctx instanceof ExpressionContext &&
+      ctx.getChildCount() === 0 &&
+      input.LA(1) === openParen
+    if (!primaryIdentifier && !parenthesizedExpression) {
       return predict(input, decision, ctx)
     }
 
@@ -72,7 +127,7 @@ function useSLLForPrimaryIdentifiers(parser: SolidityParser) {
   }
 }
 
-function parseSourceUnit(input: string, useSLL: boolean) {
+function parseSourceUnit(input: string, specialize: boolean) {
   const inputStream = new CharStream(input)
   const lexer = new SolidityLexer(inputStream)
   const tokenStream = new CommonTokenStream(lexer)
@@ -85,7 +140,7 @@ function parseSourceUnit(input: string, useSLL: boolean) {
   parser.removeErrorListeners()
   parser.addErrorListener(listener)
   parser.buildParseTrees = true
-  if (useSLL) useSLLForPrimaryIdentifiers(parser)
+  if (specialize) specializePrediction(parser, tokenStream)
 
   const sourceUnit = parser.sourceUnit()
   return { sourceUnit, listener, tokenStream, lexer }
