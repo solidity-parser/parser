@@ -7,9 +7,13 @@ import {
 
 import SolidityLexer from './antlr/SolidityLexer'
 import SolidityParser, {
+  AssemblyIdentifierOrListContext,
+  AssemblyItemContext,
   ExpressionContext,
   FunctionCallContext,
+  MappingKeyContext,
   PrimaryExpressionContext,
+  TypeNameContext,
 } from './antlr/SolidityParser'
 import {
   ASTNode,
@@ -65,24 +69,36 @@ const expressionLoop = SolidityParser._ATN.decisionToState.find(
     'ruleIndex' in state &&
     state.ruleIndex === SolidityParser.RULE_expression
 )?.decision
+const identifierTokens = SolidityParser._ATN.nextTokens(
+  SolidityParser._ATN.ruleToStartState[SolidityParser.RULE_identifier]
+)
+const address = SolidityParser.literalNames.indexOf("'address'")
+const dot = SolidityParser.literalNames.indexOf("'.'")
+const openBracket = SolidityParser.literalNames.indexOf("'['")
 const openParen = SolidityParser.literalNames.indexOf("'('")
 const closeParen = SolidityParser.literalNames.indexOf("')'")
 const semicolon = SolidityParser.literalNames.indexOf("';'")
+const assign = SolidityParser.literalNames.indexOf("':='")
+const stackAssign = SolidityParser.literalNames.indexOf("'=:'")
 const callPrecedence = 21
 const continueExpression = 1
 const endExpression = 2
+const identifierPrimary = 5
+const elementaryType = 1
+const singleAssemblyIdentifier = 1
+const assemblyExpression = 3
 
-function argumentsEndStatement(stream: CommonTokenStream) {
+function tokenAfterArguments(stream: CommonTokenStream, start: number) {
   stream.fill()
   let depth = 1
-  for (let i = stream.index + 1; i < stream.tokens.length; i++) {
+  for (let i = start + 1; i < stream.tokens.length; i++) {
     const token = stream.tokens[i]
     if (token.channel !== AntlrToken.DEFAULT_CHANNEL) continue
-    if (depth === 0) return token.type === semicolon
+    if (depth === 0) return token.type
     if (token.type === openParen) depth++
     if (token.type === closeParen) depth--
   }
-  return false
+  return AntlrToken.EOF
 }
 
 function specializePrediction(
@@ -100,20 +116,65 @@ function specializePrediction(
       let parent = ctx.parentCtx
       while (parent instanceof ExpressionContext) parent = parent.parentCtx
       if (!(parent instanceof FunctionCallContext)) return continueExpression
-      if (parent === ctx.parentCtx && argumentsEndStatement(stream)) {
+      if (
+        parent === ctx.parentCtx &&
+        tokenAfterArguments(stream, stream.index) === semicolon
+      ) {
         return endExpression
       }
       return predict(input, decision, ctx)
     }
 
-    const primaryIdentifier =
-      ctx instanceof PrimaryExpressionContext &&
-      input.LA(1) === SolidityParser.Identifier
-    const parenthesizedExpression =
-      ctx instanceof ExpressionContext &&
+    if (ctx instanceof AssemblyIdentifierOrListContext) {
+      if (identifierTokens.contains(input.LA(1)) && input.LA(2) === assign) {
+        return singleAssemblyIdentifier
+      }
+      return predict(input, decision, ctx)
+    }
+
+    if (ctx instanceof AssemblyItemContext) {
+      if (identifierTokens.contains(input.LA(1)) && input.LA(2) === openParen) {
+        const next = tokenAfterArguments(stream, input.LT(2).tokenIndex)
+        if (
+          next !== assign &&
+          next !== stackAssign &&
+          next !== AntlrToken.EOF
+        ) {
+          return assemblyExpression
+        }
+      }
+      return predict(input, decision, ctx)
+    }
+
+    if (ctx instanceof PrimaryExpressionContext) {
+      const first = input.LA(1)
+      if (!identifierTokens.contains(first))
+        return predict(input, decision, ctx)
+      const next = input.LA(2)
+      if (
+        next !== dot &&
+        next !== openBracket &&
+        !(first === address && next === SolidityParser.PayableKeyword)
+      ) {
+        return identifierPrimary
+      }
+      if (first !== SolidityParser.Identifier)
+        return predict(input, decision, ctx)
+    } else if (
+      (ctx instanceof TypeNameContext || ctx instanceof MappingKeyContext) &&
       ctx.getChildCount() === 0 &&
-      input.LA(1) === openParen
-    if (!primaryIdentifier && !parenthesizedExpression) {
+      input.LA(1) === address
+    ) {
+      const next = input.LA(2)
+      if (next !== dot && next !== SolidityParser.PayableKeyword) {
+        return elementaryType
+      }
+      return predict(input, decision, ctx)
+    } else if (
+      !(ctx instanceof ExpressionContext) ||
+      ctx.getChildCount() !== 0 ||
+      input.LA(1) !== openParen
+    ) {
       return predict(input, decision, ctx)
     }
 
